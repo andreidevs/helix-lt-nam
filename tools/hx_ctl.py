@@ -81,7 +81,7 @@ SECTION_ORDER = [0, 1, 3, 4, 2, 5, 6, 7, 10]   # offset-table order after the ma
 
 # Block "kind" (body key 9) for models whose kind can't be found in the current preset.
 # 572 (Kit Probe, amp category 12) and 147 (NAM) are amps without cab: 17 (seen on the unit).
-KNOWN_KIND = {572: 17, 147: 17}
+KNOWN_KIND = {572: 17, 516: 17, 382: 17, 380: 17, 147: 17}
 # Kinds whose parameter list carries one more value than its key-3 count says (delay and
 # reverb 8, 9, 15, 16: every such block in the 122 factory presets; the rest list as many as
 # they count). A block written with key 3 = len(values) for these is dropped by the unit,
@@ -89,8 +89,13 @@ KNOWN_KIND = {572: 17, 147: 17}
 SHORT_COUNT_KINDS = {8, 9, 15, 16}
 # Parameter values to use when neither the preset nor the factory presets have the model:
 # 572 "Kit Probe" has one parameter; the unit's edit buffer held [0.5] on 2026-10-28.
-KNOWN_PARAMS = {572: [0.5]}
-
+_NAM_DEFAULT_PARAMS = [1, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, False]
+KNOWN_PARAMS = {
+    380: list(_NAM_DEFAULT_PARAMS),
+    382: list(_NAM_DEFAULT_PARAMS),
+    516: list(_NAM_DEFAULT_PARAMS),
+    572: list(_NAM_DEFAULT_PARAMS),
+}
 
 class HxError(Exception):
     pass
@@ -170,29 +175,48 @@ def encode_preset(magic, sec, like=None):
     return head + table_hdr + table + body
 
 
-def blocks(sec):
-    return sec[0][22]
+def is_dual_dsp(sec):
+    return 1 in sec and isinstance(sec[1], dict) and isinstance(sec[1].get(22), list)
 
 
-def slot_index(path, pos):
+def blocks(sec, dsp=0):
+    if dsp not in sec or not isinstance(sec[dsp], dict) or 22 not in sec[dsp]:
+        raise HxError('preset has no DSP %d' % dsp)
+    return sec[dsp][22]
+
+
+def slot_index(sub_path, pos):
     if not 0 <= pos <= 7:
         raise HxError('slot position must be 0..7')
-    return (PATH_A_SLOTS if path == 0 else PATH_B_SLOTS)[pos]
+    if sub_path not in (0, 1):
+        raise HxError('sub-path must be 0 (A) or 1 (B)')
+    return (PATH_A_SLOTS if sub_path == 0 else PATH_B_SLOTS)[pos]
 
 
 def summarize(sec):
     out = []
-    bl = blocks(sec)
-    for path, idxs in ((0, PATH_A_SLOTS), (1, PATH_B_SLOTS)):
-        for pos, i in enumerate(idxs):
-            e = bl[i]
-            if e.get(19) == EMPTY_TYPE or e.get(20) is None:
-                continue
-            body = e[20]
-            m = body.get(24, {}) if isinstance(body, dict) else {}
-            vals = body.get(11, {}).get(4) if isinstance(body.get(11), dict) else None
-            out.append(dict(path=path, slot=pos, type=e.get(19), model_id=m.get(25), cab_id=m.get(26),
-                            kind=body.get(9), enabled=body.get(10), params=vals))
+    dsps = (0, 1) if is_dual_dsp(sec) else (0,)
+    for dsp in dsps:
+        bl = blocks(sec, dsp)
+        for sub_path, idxs in ((0, PATH_A_SLOTS), (1, PATH_B_SLOTS)):
+            for pos, i in enumerate(idxs):
+                e = bl[i]
+                if e.get(19) == EMPTY_TYPE or e.get(20) is None:
+                    continue
+                body = e[20]
+                m = body.get(24, {}) if isinstance(body, dict) else {}
+                vals = body.get(11, {}).get(4) if isinstance(body.get(11), dict) else None
+                out.append(dict(
+                    dsp=dsp,
+                    path=sub_path,
+                    slot=pos,
+                    type=e.get(19),
+                    model_id=m.get(25),
+                    cab_id=m.get(26),
+                    kind=body.get(9),
+                    enabled=body.get(10),
+                    params=vals,
+                ))
     return out
 
 
@@ -272,10 +296,15 @@ def kind_params(kind, factory=FACTORY_PRESETS):
     return None
 
 
+def _all_preset_blocks(sec):
+    dsps = (0, 1) if is_dual_dsp(sec) else (0,)
+    return [blocks(sec, d) for d in dsps]
+
+
 def find_cab_template(sec, model_id, cab_id=None, factory=FACTORY_PRESETS):
     """A block body with a cab half (24[23], 26 a cab, values under key 12) for model_id (and cab_id):
-    from the preset, then the factory presets; None when there is no such block to copy."""
-    lists = [blocks(sec)] + _factory_block_lists(factory)
+    from the preset (all DSPs), then the factory presets; None when there is no such block to copy."""
+    lists = _all_preset_blocks(sec) + _factory_block_lists(factory)
     def cabs():
         for bl in lists:
             for e in bl:
@@ -289,11 +318,14 @@ def find_cab_template(sec, model_id, cab_id=None, factory=FACTORY_PRESETS):
 
 
 def find_kind_and_params(sec, model_id, factory=FACTORY_PRESETS):
-    """(kind, values) of a block with this model: first in the given preset, then in the
+    """(kind, values) of a block with this model: first in the given preset (all DSPs), then in the
     stock factory presets (Entry 12 of the stock .hxf), else (None, None)."""
-    k, p = _find_in_blocks(blocks(sec), model_id)
-    if k is not None or not factory or not os.path.exists(factory):
-        return k, p
+    for bl in _all_preset_blocks(sec):
+        k, p = _find_in_blocks(bl, model_id)
+        if k is not None:
+            return k, p
+    if not factory or not os.path.exists(factory):
+        return None, None
     d = _factory_bytes(factory)
     up = msgpack.Unpacker(raw=False, strict_map_key=False, unicode_errors='surrogateescape')
     up.feed(d[0x40:])
@@ -324,30 +356,33 @@ def _used(bl, i):
     return bl[i].get(19) != EMPTY_TYPE and bl[i].get(20) is not None
 
 
-def last_used_pos(sec, path=0):
-    """The last position used on either path: the Stomp's paths share one row of 8 positions
-    (a position holds one block, on path A or B; the unit shows only one of two blocks at the
-    same position), so 'end' is after both."""
-    bl = blocks(sec)
-    used = [pos for pos in range(8) if _used(bl, PATH_A_SLOTS[pos]) or _used(bl, PATH_B_SLOTS[pos])]
+def last_used_pos(sec, dsp=0, sub_path=0):
+    bl = blocks(sec, dsp)
+    if is_dual_dsp(sec):
+        idxs = PATH_A_SLOTS if sub_path == 0 else PATH_B_SLOTS
+        used = [pos for pos in range(8) if _used(bl, idxs[pos])]
+    else:
+        used = [pos for pos in range(8) if _used(bl, PATH_A_SLOTS[pos]) or _used(bl, PATH_B_SLOTS[pos])]
     return used[-1] if used else -1
 
 
-def check_position_free(sec, path, pos):
+def check_position_free(sec, dsp, sub_path, pos):
     """HxError when the other path has a block at pos (the Stomp's paths share the positions)."""
-    other = PATH_B_SLOTS if path == 0 else PATH_A_SLOTS
-    if _used(blocks(sec), other[pos]):
+    if is_dual_dsp(sec):
+        return  # Helix LT/Floor: Paths 1 and 2 run on independent DSPs; A/B splits have independent grids
+    other = PATH_B_SLOTS if sub_path == 0 else PATH_A_SLOTS
+    if _used(blocks(sec, dsp), other[pos]):
         raise HxError('position %d is used on path %d: the HX Stomp\'s paths share 8 positions, '
-                      'one block each (use PATH:end or a free position)' % (pos, 1 - path))
+                      'one block each (use PATH:end or a free position)' % (pos, 1 - sub_path))
 
 
-def set_model(sec, path, pos, model_id, params=None, kind=None, enabled=True, clear_after=False,
-              clear_path_b=False, cab_id=None):
+def set_model(sec, sub_path, pos, model_id, params=None, kind=None, enabled=True, clear_after=False,
+              clear_path_b=False, cab_id=None, dsp=0):
     """Edit sections in place: put model_id into (path, pos). cab_id: a block with a cab half
     (a dual cab's second cab, an amp's cab); cab blocks are copied from a block of the same
     model (find_cab_template), params replacing its first values list."""
-    bl = blocks(sec)
-    i = slot_index(path, pos)
+    bl = blocks(sec, dsp)
+    i = slot_index(sub_path, pos)
     k0, p0 = find_kind_and_params(sec, model_id)
     tpl = find_cab_template(sec, model_id, cab_id) if cab_id is not None or (k0 is None and kind is None) else None
     if tpl is not None:
@@ -373,14 +408,14 @@ def set_model(sec, path, pos, model_id, params=None, kind=None, enabled=True, cl
                                   11: {2: len(params), 3: len(params) - (kind in SHORT_COUNT_KINDS),
                                        4: list(params)},
                                   12: {2: 0, 3: 0, 4: []}}}
-    _clear(bl, path, pos, clear_after, clear_path_b)
-    check_position_free(sec, path, pos)
+    _clear(bl, sub_path, pos, clear_after, clear_path_b)
+    check_position_free(sec, dsp, sub_path, pos)
     return sec
 
 
-def _clear(bl, path, pos, clear_after, clear_path_b):
+def _clear(bl, sub_path, pos, clear_after, clear_path_b):
     if clear_after:
-        idxs = PATH_A_SLOTS if path == 0 else PATH_B_SLOTS
+        idxs = PATH_A_SLOTS if sub_path == 0 else PATH_B_SLOTS
         for j in idxs[pos + 1:]:
             bl[j] = {19: EMPTY_TYPE, 20: None}
     if clear_path_b:
@@ -674,18 +709,24 @@ def midi_program_change(program, channel=0, port_name='HX Stomp'):
 # --------------------------------------------------------------------------- CLI
 
 def _parse_slot(s, sec=None):
-    """POS | PATH:POS | end | PATH:end ('end' = the slot after the last used one)."""
-    p, q = s.split(':', 1) if ':' in s else ('0', s)
-    path = int(p)
+    """POS | PATH:POS | DSP:PATH:POS | end | PATH:end | DSP:PATH:end"""
+    parts = s.split(':')
+    if len(parts) == 1:
+        dsp, sub_path, q = 0, 0, parts[0]
+    elif len(parts) == 2:
+        dsp, sub_path, q = 0, int(parts[0]), parts[1]
+    elif len(parts) == 3:
+        dsp, sub_path, q = int(parts[0]), int(parts[1]), parts[2]
+    else:
+        raise HxError('invalid slot spec %r (expected POS, PATH:POS, or DSP:PATH:POS)' % s)
     if q == 'end':
         if sec is None:
             raise HxError('--slot end needs the preset')
-        pos = last_used_pos(sec, path) + 1
+        pos = last_used_pos(sec, dsp, sub_path) + 1
         if pos > 7:
-            raise HxError('path %d is full' % path)
-        return path, pos
-    return path, int(q)
-
+            raise HxError('dsp %d path %d is full' % (dsp, sub_path))
+        return dsp, sub_path, pos
+    return dsp, sub_path, int(q)
 
 def _print_summary(sec, cur=None):
     if cur:
@@ -693,9 +734,11 @@ def _print_summary(sec, cur=None):
     bl = summarize(sec)
     if not bl:
         print('  (no blocks)')
+    dual = is_dual_dsp(sec)
     for b in bl:
-        print('  path %d slot %d: model %s kind %s %s params %s' % (
-            b['path'], b['slot'], b['model_id'], b['kind'], 'on' if b['enabled'] else 'off', b['params']))
+        prefix = 'dsp %d path %d' % (b['dsp'], b['path']) if dual else 'path %d' % b['path']
+        print('  %s slot %d: model %s kind %s %s params %s' % (
+            prefix, b['slot'], b['model_id'], b['kind'], 'on' if b['enabled'] else 'off', b['params']))
 
 
 def preset_names(lst):
@@ -779,11 +822,11 @@ def main(argv=None):
     if args.dry_run and args.from_file and args.cmd in ('set-model', 'load-preset'):
         if args.cmd == 'set-model':
             magic, sec = load_file(args.from_file)
-            path, pos = _parse_slot(args.slot, sec)
+            dsp, path, pos = _parse_slot(args.slot, sec)
             params = parse_params(args.params) if args.params else None
             try:
                 set_model(sec, path, pos, args.model_id, params, args.kind, not args.disabled,
-                          args.clear_after, args.clear_path_b, args.cab_id)
+                          args.clear_after, args.clear_path_b, args.cab_id, dsp=dsp)
             except HxError as e:
                 sys.exit('error: %s' % e)
         else:
@@ -852,16 +895,18 @@ def main(argv=None):
             if args.bin:
                 open(args.bin, 'wb').write(blob)
         elif args.cmd == 'move':
-            (sp_, sq), (dp, dq) = _parse_slot(args.src), _parse_slot(args.dst)
+            (sdsp, sp_, sq), (ddsp, dp, dq) = _parse_slot(args.src), _parse_slot(args.dst)
+            if sdsp != ddsp:
+                raise HxError('moving blocks across DSPs is not supported by cmd 0x2b')
             magic, before = hx.get_preset()
-            e = blocks(before)[slot_index(sp_, sq)]
+            e = blocks(before, sdsp)[slot_index(sp_, sq)]
             mid = e.get(20, {}).get(24, {}).get(25) if isinstance(e.get(20), dict) else None
             if mid is None:
-                raise HxError('no block at path %d slot %d' % (sp_, sq))
+                raise HxError('no block at dsp %d path %d slot %d' % (sdsp, sp_, sq))
             if (dp, dq) != (sp_, sq) and dq != sq:
-                check_position_free(before, dp, dq)
-            if _used(blocks(before), slot_index(dp, dq)) and (dp, dq) != (sp_, sq):
-                raise HxError('path %d slot %d holds a block: cmd 0x2b onto a used slot replaces it' % (dp, dq))
+                check_position_free(before, ddsp, dp, dq)
+            if _used(blocks(before, ddsp), slot_index(dp, dq)) and (dp, dq) != (sp_, sq):
+                raise HxError('dsp %d path %d slot %d holds a block: cmd 0x2b onto a used slot replaces it' % (ddsp, dp, dq))
             if args.dry_run:
                 print('[dry-run] would send cmd 0x2b {from %d, to %d} (model %d)'
                       % (slot_index(sp_, sq), slot_index(dp, dq), mid))
@@ -886,10 +931,10 @@ def main(argv=None):
                     open(args.save_before, 'w').write(json.dumps(dict(
                         setlist=c['setlist'], preset_index=c['preset'], name=c['name'], magic=magic,
                         blocks=summarize(sec), preset=to_json(sec)), indent=1) + '\n')
-                path, pos = _parse_slot(args.slot, sec)
+                dsp, path, pos = _parse_slot(args.slot, sec)
                 params = parse_params(args.params) if args.params else None
                 set_model(sec, path, pos, args.model_id, params, args.kind, not args.disabled,
-                          args.clear_after, args.clear_path_b, args.cab_id)
+                          args.clear_after, args.clear_path_b, args.cab_id, dsp=dsp)
             blob = encode_preset(magic, sec, like=before_blob)
             if args.dry_run:
                 print('[dry-run] would send cmd 0x15 with a %d-byte preset (unit now holds %d bytes):'
@@ -901,13 +946,13 @@ def main(argv=None):
             print('edit buffer after write:')
             _print_summary(got, hx.current())
             if args.cmd == 'set-model':
-                e = blocks(got)[slot_index(path, pos)]
+                e = blocks(got, dsp)[slot_index(path, pos)]
                 mid = e.get(20, {}).get(24, {}).get(25) if isinstance(e.get(20), dict) else None
                 if mid != args.model_id:
                     hint = (' The edit buffer came back empty: the unit dropped the preset (a third'
                             ' kind-17 block, amp or preamp, does that; or over the DSP budget).') if not summarize(got) else ''
                     sys.exit('error: read back model %s at that slot, not %d.%s' % (mid, args.model_id, hint))
-                print('verified: model %d at path %d slot %d' % (mid, path, pos))
+                print('verified: model %d at dsp %d path %d slot %d' % (mid, dsp, path, pos))
             elif summarize(got) != summarize(sec):
                 sys.exit('error: read-back blocks differ from what was written')
             else:
